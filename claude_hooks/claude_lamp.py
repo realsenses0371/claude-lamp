@@ -1,0 +1,251 @@
+#!/usr/bin/env python3
+"""
+Claude Lamp — direct serial hook for WS2812 LED ring.
+Sends commands to Arduino via USB serial. No persistent daemon needed.
+
+Usage:
+  claude_lamp.exe working|idle|input|off    (hook mode)
+  claude_lamp.exe --status                  (show status)
+"""
+
+import logging
+import os
+import sys
+import tempfile
+import time
+
+import serial
+import serial.tools.list_ports
+
+TEMP = tempfile.gettempdir()
+LOCK_FILE = os.path.join(TEMP, "claude_lamp.lock")
+STATE_FILE = os.path.join(TEMP, "claude_lamp_state")
+LOG_FILE = os.path.join(TEMP, "claude_lamp.log")
+
+CH340_VID = 0x1A86
+CH340_PID = 0x7523
+BAUD_RATE = 115200
+VALID_STATES = ("working", "idle", "input", "off")
+LOCK_TIMEOUT = 3.0       # max seconds to wait for file lock
+ARDUINO_RESET_WAIT = 1.2  # seconds to wait after opening port (Arduino reset)
+
+log = logging.getLogger("claude_lamp")
+
+
+# ----------------------------------------------------------
+# Logging
+# ----------------------------------------------------------
+
+def setup_logging():
+    logging.basicConfig(
+        filename=LOG_FILE,
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+        datefmt="%H:%M:%S",
+    )
+
+
+# ----------------------------------------------------------
+# Port discovery
+# ----------------------------------------------------------
+
+def find_port():
+    env_port = os.environ.get("CLAUDE_LAMP_PORT")
+    if env_port:
+        return env_port
+
+    ports = serial.tools.list_ports.comports()
+    if not ports:
+        return None
+
+    for p in ports:
+        if p.vid == CH340_VID and p.pid == CH340_PID:
+            return p.device
+
+    for p in ports:
+        desc = p.description.lower() if p.description else ""
+        if "ch340" in desc or "arduino" in desc:
+            return p.device
+
+    return None
+
+
+# ----------------------------------------------------------
+# File-based lock (prevents concurrent COM port access)
+# ----------------------------------------------------------
+
+def acquire_lock():
+    """Try to acquire the lock file. Returns True on success."""
+    deadline = time.monotonic() + LOCK_TIMEOUT
+    while time.monotonic() < deadline:
+        try:
+            fd = os.open(LOCK_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()}\n{time.time()}".encode())
+            os.close(fd)
+            return True
+        except FileExistsError:
+            # Check if the existing lock is stale (> 30s)
+            try:
+                with open(LOCK_FILE) as f:
+                    lines = f.read().strip().splitlines()
+                if len(lines) >= 2:
+                    lock_time = float(lines[1])
+                    if time.time() - lock_time > 30:
+                        os.unlink(LOCK_FILE)
+                        continue
+            except (ValueError, OSError):
+                try:
+                    os.unlink(LOCK_FILE)
+                except OSError:
+                    pass
+                continue
+            time.sleep(0.1)
+    return False
+
+
+def release_lock():
+    try:
+        os.unlink(LOCK_FILE)
+    except OSError:
+        pass
+
+
+# ----------------------------------------------------------
+# Hook mode — open port, send command, close port
+# ----------------------------------------------------------
+
+def hook_mode(state):
+    """Write state file and send command directly to Arduino."""
+
+    # Write state file for status display
+    try:
+        with open(STATE_FILE, "w") as f:
+            f.write(state)
+    except OSError:
+        pass
+
+    setup_logging()
+    log.info("Hook: %s", state)
+
+    if not acquire_lock():
+        log.info("Skipped (another hook in progress)")
+        return
+
+    try:
+        port = find_port()
+        if not port:
+            log.warning("No port found")
+            return
+
+        ser = serial.Serial(port, BAUD_RATE, timeout=0.5)
+        try:
+            # Wait for Arduino to finish reset and send READY
+            # Arduino bootloader takes ~1s, then setup() prints READY
+            deadline = time.monotonic() + 3.0
+            ready_seen = False
+            while time.monotonic() < deadline:
+                line = ser.readline()
+                if line:
+                    text = line.decode("ascii", errors="replace").strip()
+                    if "READY" in text:
+                        ready_seen = True
+                        break
+
+            if not ready_seen:
+                # If READY not seen (Arduino already running), just proceed
+                ser.reset_input_buffer()
+            else:
+                # Small delay after READY to ensure Arduino enters main loop
+                time.sleep(0.15)
+
+            cmd = state.upper() + "\n"
+            ser.write(cmd.encode("ascii"))
+            ser.flush()
+            log.info("Sent: %s (ready=%s)", state.upper(), ready_seen)
+
+            # Brief pause to ensure transmission completes
+            time.sleep(0.05)
+        finally:
+            ser.close()
+    except serial.SerialException as e:
+        log.error("Serial error: %s", e)
+    finally:
+        release_lock()
+
+
+# ----------------------------------------------------------
+# Status / diagnostics
+# ----------------------------------------------------------
+
+def show_status():
+    """Show current state and port info."""
+    setup_logging()
+
+    state = "(none)"
+    try:
+        with open(STATE_FILE) as f:
+            state = f.read().strip()
+    except FileNotFoundError:
+        pass
+
+    locked = os.path.exists(LOCK_FILE)
+    port = find_port()
+
+    lines = [
+        "=== Claude Lamp Status ===",
+        "",
+        f"Current state:  {state}",
+        f"COM port:       {port or 'NOT FOUND'}",
+        f"Port locked:    {'YES' if locked else 'NO'}",
+        f"State file:     {STATE_FILE}",
+        f"Lock file:      {LOCK_FILE}",
+        f"Log file:       {LOG_FILE}",
+    ]
+
+    # Show last log entries
+    try:
+        with open(LOG_FILE) as f:
+            tail = f.readlines()[-10:]
+        if tail:
+            lines.append("")
+            lines.append("--- Last 10 log lines ---")
+            lines.extend(line.rstrip() for line in tail)
+    except FileNotFoundError:
+        pass
+
+    for line in lines:
+        print(line)
+
+    print()
+    input("Press Enter to close...")
+
+
+# ----------------------------------------------------------
+# Entry point
+# ----------------------------------------------------------
+
+def main():
+    arg = sys.argv[1].lower() if len(sys.argv) >= 2 else ""
+
+    if arg == "--status":
+        show_status()
+    elif arg in VALID_STATES:
+        hook_mode(arg)
+    else:
+        show_status()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as e:
+        # Last resort: write crash info to temp file
+        try:
+            crash_file = os.path.join(TEMP, "claude_lamp_crash.txt")
+            with open(crash_file, "w") as f:
+                f.write(f"FATAL ERROR: {e}\n\n")
+                import traceback
+                traceback.print_exc(file=f)
+        except Exception:
+            pass
+        raise
