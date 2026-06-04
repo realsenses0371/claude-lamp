@@ -1,11 +1,11 @@
 /*
  * Claude Lamp — Arduino firmware for WS2812 16-LED ring.
- * Receives serial commands from claude_lamp_daemon.py.
+ * Rd:\ai code\环形LED2812灯带\claude-lamp\arduino\claude_lamp\claude_lamp.inoeceives serial commands from claude_lamp_daemon.py.
  *
  * Commands (newline-terminated):
  *   WORKING  - comet chase animation (blue-white)
  *   IDLE     - solid warm orange
- *   INPUT    - breathing purple pulse
+ *   INPUT    - red flashing (alert)
  *   OFF      - all LEDs off
  *
  * Sends "READY" once on startup for handshake.
@@ -29,10 +29,10 @@ int  comet_pos = 0;
 unsigned long last_comet_step = 0;
 const unsigned long COMET_INTERVAL = 60;  // ms per step (~1s per revolution)
 
-// Animation globals for INPUT state (breathing pulse)
+// Animation globals for INPUT state (red flashing)
 unsigned long last_input_step = 0;
-const unsigned long INPUT_INTERVAL = 25;  // ms per breath step
-int breath_phase = 0;  // 0–255, driven by sine wave
+const unsigned long INPUT_INTERVAL = 400;  // ms per blink phase (400ms on / 400ms off)
+bool input_leds_on = false;
 
 // One-shot flag: true when a static state has already been drawn
 bool static_drawn = false;
@@ -125,18 +125,19 @@ void update_idle() {
   static_drawn = true;
 }
 
-// --- INPUT: breathing purple pulse ---
+// --- INPUT: red flashing (alert) ---
 void update_input() {
   unsigned long now = millis();
   if (now - last_input_step < INPUT_INTERVAL) return;
   last_input_step = now;
 
-  // Advance phase and compute brightness via sine wave
-  breath_phase = (breath_phase + 2) & 0xFF;  // 0–255, wraps around
-  uint8_t brightness = sin8(breath_phase);    // 0–255 sine wave
-  uint8_t scaled = map(brightness, 0, 255, 30, 255);  // never fully dark
+  input_leds_on = !input_leds_on;
 
-  fill_solid(leds, NUM_LEDS, CRGB(200, 0, 255).nscale8(scaled));
+  if (input_leds_on) {
+    fill_solid(leds, NUM_LEDS, CRGB(255, 0, 0));
+  } else {
+    FastLED.clear();
+  }
   FastLED.show();
 }
 
