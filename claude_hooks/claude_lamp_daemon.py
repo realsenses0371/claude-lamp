@@ -152,7 +152,8 @@ def send_command(ser, cmd):
 def read_state():
     try:
         with open(STATE_FILE) as f:
-            return f.read().strip()
+            raw = f.read().strip()
+            return raw.splitlines()[0] if raw else ""
     except FileNotFoundError:
         return ""
 

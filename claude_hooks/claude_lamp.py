@@ -114,13 +114,29 @@ def release_lock():
 # Hook mode — open port, send command, close port
 # ----------------------------------------------------------
 
+STATE_CACHE_SECS = 5  # max age of cached state before force-resend
+
 def hook_mode(state):
     """Write state file and send command directly to Arduino."""
 
-    # Write state file for status display
+    # Check if state is unchanged AND recently set — skip serial to avoid
+    # Arduino reset. If the state file is older than STATE_CACHE_SECS,
+    # force resend (covers session restarts where Arduino may have reset).
+    try:
+        with open(STATE_FILE) as f:
+            lines = f.read().strip().splitlines()
+        if len(lines) >= 2:
+            prev_state = lines[0]
+            prev_ts = float(lines[1])
+            if prev_state == state and (time.time() - prev_ts) < STATE_CACHE_SECS:
+                return  # Recently set to this state, skip
+    except (FileNotFoundError, ValueError):
+        pass
+
+    # Write state file with timestamp
     try:
         with open(STATE_FILE, "w") as f:
-            f.write(state)
+            f.write(f"{state}\n{time.time()}")
     except OSError:
         pass
 
@@ -184,7 +200,8 @@ def show_status():
     state = "(none)"
     try:
         with open(STATE_FILE) as f:
-            state = f.read().strip()
+            raw = f.read().strip()
+            state = raw.splitlines()[0] if raw else "(empty)"
     except FileNotFoundError:
         pass
 
